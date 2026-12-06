@@ -1,26 +1,123 @@
 #!/bin/sh
-# 98-nikki-tuning —— 新固件首启时的 nikki 默认值
+# 98-nikki-tuning —— 新固件首启时写入 nikki 的实测调优值
 #
-# 两个坑都在 2026-11-21 实测踩过（231MB RAM / 0 swap 的 WR30U）：
-#
-# 1) test_profile=1（上游默认）
-#    start_service 在 procd 起 core 之前，会先跑一份完整的 `mihomo -t`
-#    预检 —— 26KB config + 8.4MB geoip.metadb 全量加载。旧 UPX 版这一份
-#    峰值 ~40MB；而当时机器 MemAvailable 只有 8-12MB，直接触发全局 OOM。
-#    更糟的是 start_service 不先停旧实例，连点几次 LuCI 启动就叠几个进程。
-#    关掉后实测启动 6.26s（原来 >30s），无新 OOM。
-#
-# 2) GOMEMLIMIT 没设
-#    Go 默认按可用内存推 GC 目标，在这种小内存机器上会放任堆涨到被杀。
-#    96MiB 让 runtime 提前收缩，实测稳定在 60-70MB RSS。
-#
-# 用 uci-defaults 而不是改 /etc/config/nikki：后者是 conffile，
-# 首次安装时生成，源码树里没有可靠副本可 sed。
+# 全部参数来自 2026-12-06 在 WR30U（231MB RAM / 双核 A53）上的实机验证。
+# 用 uci-defaults 而不是改 /etc/config/nikki：后者是 conffile，首次安装时
+# 才生成，源码树里没有可靠副本可 sed。
 
 [ -f /etc/config/nikki ] || exit 0
 
+# ---------------------------------------------------------------------------
+# 1) 启动前全量预检（上游默认 1）
+#
+# start_service 在 procd 起 core 之前会先跑一份完整 `mihomo -t`：26KB 配置
+# + 8.4MB geoip.metadb 全量加载，峰值 ~40MB。机器只剩 8-12MB 时直接 OOM。
+# 而且 start_service 不先停旧实例，连点几次 LuCI 启动就叠几个进程。
+# 关掉后实测启动 6.26s（原来 >30s）。
+# ---------------------------------------------------------------------------
 uci -q set nikki.config.test_profile='0'
-uci -q set nikki.procd.env_go_mem_limit='96MiB'
+
+# ---------------------------------------------------------------------------
+# 2) Go 堆上限
+#
+# 不设的话 Go 按可用内存推 GC 目标，小内存机器上会放任堆涨到被杀。
+# 96MiB 偏大（实测堆能涨到 52MB RssAnon），56MiB 更贴合这台机器：
+# 改后 RssAnon 稳定在 24MB 左右，MemAvailable 从 16MB 回到 60MB+。
+# ---------------------------------------------------------------------------
+uci -q set nikki.procd.env_go_mem_limit='56MiB'
+
+# ---------------------------------------------------------------------------
+# 3) 关 IPv6
+#
+# 这台没有全局 IPv6（只有 LAN ULA），mihomo 里开着纯属额外开销。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.ipv6='0'
+
+# ---------------------------------------------------------------------------
+# 4) TUN 栈改 system
+#
+# mixed 会用 gVisor 跑 UDP（nikki 的 udp_mode=tun），gVisor netstack 在
+# 231MB 机器上是明显负担。system 交给内核，实测 VmRSS 少 6MB。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.tun_stack='system'
+
+# ---------------------------------------------------------------------------
+# 5) 关掉冗余监听端口
+#
+# mixed-port 7890 已经同时提供 http + socks，8080/1080 是重复的。
+# 关掉少两个监听 socket，也少两个对外暴露面。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.http_port='0'
+uci -q set nikki.mixin.socks_port='0'
+
+# ---------------------------------------------------------------------------
+# 6) API 只绑 LAN
+#
+# 上游默认 [::]:9090 —— 这台路由器的 WAN 是 WiFi STA，上游局域网
+# (192.168.1.0/24) 的设备能直接访问到 9090。改成只绑 10.0.0.1。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.api_listen='10.0.0.1:9090'
+
+# ---------------------------------------------------------------------------
+# 7) API secret 与代理认证
+#
+# 默认 config 里既没有 api_secret 也没有 init 标记，99_init_nikki 会直接
+# return，导致 API 无密钥裸奔。这里显式写死（仅 LAN 可达）。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.api_secret='095396'
+uci -q set nikki.@authentication[0].password='095396'
+
+# ---------------------------------------------------------------------------
+# 8) 每日 3:00 自动重启
+#
+# mihomo 的 Go 堆长期运行会缓慢增长（实测 990 连接时 RssAnon 到 50MB），
+# 每天凌晨重启一次清掉碎片，避免周末长时间跑出 OOM。
+# ---------------------------------------------------------------------------
+uci -q set nikki.config.scheduled_restart='1'
+uci -q set nikki.config.scheduled_restart_cron='0 3 * * *'
+
+# ---------------------------------------------------------------------------
+# 9) fake-ip 过滤
+#
+# 只需要 LAN 本地域名走真实解析。注意不要加 +.plex.direct —— 加了之后
+# plex.direct 会解析成真实 LAN IP，被 nft 的 reserved_ip 直接放行，
+# 反而让 DOMAIN-KEYWORD,10-0-0-90,REJECT 这类规则永远匹配不到。
+# ---------------------------------------------------------------------------
+uci -q set nikki.mixin.fake_ip_filter='1'
+while uci -q del_list nikki.mixin.fake_ip_filters='+.plex.direct' 2>/dev/null; do :; done
+uci -q add_list nikki.mixin.fake_ip_filters='+.lan'
+uci -q add_list nikki.mixin.fake_ip_filters='+.local'
+
+# ---------------------------------------------------------------------------
+# 10) GeoIP / GeoSite 数据源镜像（关键）
+#
+# 默认从 github.com 直连下 geoip.metadb（8.4MB）：实测只有 28KB/s，90 秒
+# 后 context deadline exceeded → `Parse config error: rules[71]
+# [GEOIP,CN,DIRECT]` → mihomo 直接 fatal 退出。
+#
+# 而 nikki 等 TUN 只有 30 秒，等不到就 `[Proxy] Timeout, TUN device is
+# not online` → App Exit，表现为「怎么都起不来」。
+#
+# 镜像实测：testingcf.jsdelivr.net 577KB/s；cdn.jsdelivr.net / ghproxy.net
+# / ghfast.top / github 直连全部连不上；gh-proxy.com 只有 10KB/s。
+#
+# 设了镜像后仍建议首次预下载（8.4MB / 577KB/s ≈ 15s，贴近 30s 上限）。
+# ---------------------------------------------------------------------------
+GEOX='https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release'
+uci -q set nikki.mixin.geosite_url="$GEOX/geosite.dat"
+uci -q set nikki.mixin.geoip_mmdb_url="$GEOX/geoip.metadb"
+uci -q set nikki.mixin.geoip_dat_url="$GEOX/geoip.dat"
+
+# ---------------------------------------------------------------------------
+# 11) TUN 等待超时 30s → 120s
+#
+# 首次启动 mihomo 要先下 geosite.dat(4.2MB) + geoip.metadb(8.4MB) 才建 TUN。
+# 即使走 577KB/s 的镜像也要 ~22 秒，叠加规则集下载很容易超过 30 秒，
+# 于是 nikki 打 `[Proxy] Timeout, TUN device is not online` 后直接退出。
+# 放宽到 120 秒，让首次冷启动有足够时间把数据落盘（后续启动走本地缓存，秒起）。
+# ---------------------------------------------------------------------------
+uci -q set nikki.proxy.tun_timeout='120'
+
 uci -q commit nikki
 
 exit 0
