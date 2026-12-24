@@ -118,6 +118,36 @@ uci -q set nikki.mixin.geoip_dat_url="$GEOX/geoip.dat"
 # ---------------------------------------------------------------------------
 uci -q set nikki.proxy.tun_timeout='120'
 
+# ---------------------------------------------------------------------------
+# 12) 开机自启
+#
+# 默认 enabled=0，刷完固件 nikki 不会自动起来。
+# ---------------------------------------------------------------------------
+uci -q set nikki.config.enabled='1'
+
 uci -q commit nikki
+
+# ---------------------------------------------------------------------------
+# 13) WiFi：SSID=WR30U / WPA2-PSK / 5G 固定 channel 149
+#
+# 默认 SSID 是 LEDE，无密码。
+# radio1 (5G) 同时跑 STA(ch149) + AP，若 AP 用 auto channel 会触发
+# hostapd 报 "Wrong coupling between HT and VHT/HE channel setting"
+# 导致 5G AP 启动失败（wlan1-1 NO-CARRIER）。固定到与 STA 相同的 149。
+# ---------------------------------------------------------------------------
+[ -f /etc/config/wireless ] || exit 0
+
+uci -q set wireless.default_radio0.ssid='WR30U'
+uci -q set wireless.default_radio0.encryption='psk2'
+uci -q set wireless.default_radio0.key='798847784'
+
+uci -q set wireless.default_radio1.ssid='WR30U'
+uci -q set wireless.default_radio1.encryption='psk2'
+uci -q set wireless.default_radio1.key='798847784'
+uci -q set wireless.radio1.channel='149'
+uci -q set wireless.radio1.htmode='VHT80'
+uci -q set wireless.radio1.country='CN'
+
+uci -q commit wireless
 
 exit 0
